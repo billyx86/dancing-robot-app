@@ -60,5 +60,6 @@ https://billyx86.github.io/dancing-robot-app/
 - Social meta (Open Graph + Twitter card) and a 1200×630 `og-image.png` for chat link previews
 - Branded `404` page and an SVG/favicon icon
 - `scripts/check-modes.mjs` CI guard keeps the React app and vanilla fallback (`index.html` / `public/demo.html`) in sync on dance modes, mode buttons, `.mode-*` dance classes, and per-mode caption strings, and asserts `index.html`, `public/demo.html`, and `public/404.html` carry the full Open Graph block
+- CI enforces byte-identity between `index.html` and `public/demo.html` (`cmp -s`), and `scripts/check-modes.mjs` guards `.mode-*` animation rules and `@keyframes` parity across `src/styles.css`, `index.html`, and `public/demo.html`
 
 Live standalone page: open `index.html`.

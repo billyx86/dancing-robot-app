@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Parity guard: the React app (src/lib/dance.ts MODES/CAPTIONS, src/styles.css)
 // and the vanilla fallback (index.html / public/demo.html) must agree on dance
-// modes, mode buttons, `.mode-*` dance classes, per-mode caption strings, and
-// Open Graph social meta. If they drift, CI fails here.
+// modes, mode buttons, `.mode-*` dance classes, per-mode caption strings,
+// `.mode-*` animation rules, `@keyframes` sets, and Open Graph social meta.
+// If they drift, CI fails here.
 // See issue: "public/demo.html is a second, divergent implementation".
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -54,6 +55,77 @@ function captionsFrom(text, objectPattern) {
     map.set(match[1], quotedTokens(match[2]))
   }
   return map
+}
+
+const ANIMATION_TARGETS = [
+  'body-bounce',
+  'torso-group',
+  'arm-l',
+  'arm-r',
+  'leg-l',
+  'leg-r',
+  'antenna',
+  'head-group',
+]
+
+// Strip CSS /* ... */ comments so commented-out rules/keyframes are ignored.
+function stripCssComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\//g, '')
+}
+
+// Strip @media (...) { ... } blocks so reduced-motion `animation: none`
+// overrides do not collide with `.mode-*` animation rules.
+function stripMediaBlocks(text) {
+  let out = ''
+  let i = 0
+  while (i < text.length) {
+    const idx = text.indexOf('@media', i)
+    if (idx === -1) {
+      out += text.slice(i)
+      break
+    }
+    out += text.slice(i, idx)
+    const open = text.indexOf('{', idx)
+    if (open === -1) {
+      out += text.slice(idx)
+      break
+    }
+    let depth = 1
+    let j = open + 1
+    while (j < text.length && depth > 0) {
+      if (text[j] === '{') depth++
+      else if (text[j] === '}') depth--
+      j++
+    }
+    i = j
+  }
+  return out
+}
+
+// Pull a Map<`${mode}.${target}`, normalizedAnimation> from `.mode-<name> .<target>` rules.
+function animationsFrom(text, targets) {
+  const targetSet = new Set(targets)
+  const cleaned = stripMediaBlocks(stripCssComments(text))
+  const map = new Map()
+  for (const m of cleaned.matchAll(/\.mode-([a-z0-9_-]+)\s+\.([a-z0-9_-]+)\s*\{([^}]*)\}/g)) {
+    const [, mode, target, body] = m
+    if (!targetSet.has(target)) continue
+    const anim = body.match(/(?:^|[\s;])animation\s*:\s*([^;]+)/i)
+    if (anim) {
+      map.set(`${mode}.${target}`, anim[1].trim().replace(/\s+/g, ' '))
+    }
+  }
+  return map.size ? map : null
+}
+
+// Pull the sorted unique `@keyframes <name>` declaration names from CSS.
+function keyframesFrom(text) {
+  const cleaned = stripCssComments(text)
+  const names = new Set()
+  for (const m of cleaned.matchAll(/@keyframes\s+([a-zA-Z0-9_-]+)/g)) {
+    names.add(m[1])
+  }
+  return names.size ? [...names].sort() : null
 }
 
 const danceTs = read('src/lib/dance.ts')
@@ -181,6 +253,102 @@ if (reactCaptions && (indexCaptions || demoCaptions)) {
   }
 }
 
+const animationModes = react ?? ['groove', 'robot', 'breakdance', 'panic']
+const reactAnimations = animationsFrom(stylesCss, ANIMATION_TARGETS)
+const indexAnimations = animationsFrom(indexSource, ANIMATION_TARGETS)
+const demoAnimations = animationsFrom(demoSource, ANIMATION_TARGETS)
+
+const expectedAnimationKeys = animationModes.flatMap((mode) =>
+  ANIMATION_TARGETS.map((target) => `${mode}.${target}`),
+)
+const expectedAnimationKeySet = new Set(expectedAnimationKeys)
+
+const reportAnimations = (label, map) => {
+  if (!map) {
+    failed = true
+    console.log(`  MISS ${label}: null`)
+    return
+  }
+  const missing = expectedAnimationKeys.filter((k) => !map.has(k))
+  const extra = [...map.keys()].filter((k) => !expectedAnimationKeySet.has(k))
+  const ok = missing.length === 0 && extra.length === 0
+  if (!ok) {
+    failed = true
+    const parts = [
+      ...(missing.length ? [`missing ${missing.join(', ')}`] : []),
+      ...(extra.length ? [`extra ${extra.join(', ')}`] : []),
+    ]
+    console.log(`  MISS ${label}: ${parts.join('; ')}`)
+    return
+  }
+  const summary = animationModes
+    .map((m) => `${m}(${ANIMATION_TARGETS.filter((t) => map.has(`${m}.${t}`)).length})`)
+    .join(', ')
+  console.log(`  ok   ${label}: ${summary}`)
+}
+
+console.log('Animation parity check')
+reportAnimations('src/styles.css    anims   ', reactAnimations)
+reportAnimations('index.html        anims   ', indexAnimations)
+reportAnimations('public/demo.html  anims   ', demoAnimations)
+
+if (reactAnimations && (indexAnimations || demoAnimations)) {
+  for (const key of expectedAnimationKeys) {
+    const rVal = reactAnimations.get(key)
+    if (rVal == null) continue
+    const iVal = indexAnimations?.get(key) ?? null
+    const dVal = demoAnimations?.get(key) ?? null
+    const indexDiff = indexAnimations != null && rVal !== iVal
+    const demoDiff = demoAnimations != null && rVal !== dVal
+    if (indexDiff || demoDiff) {
+      failed = true
+      const wrong = [
+        ...(indexDiff ? ['index.html'] : []),
+        ...(demoDiff ? ['public/demo.html'] : []),
+      ]
+      console.log(`  FAIL ${wrong.join(', ')} animation[${key}] differs from src/styles.css`)
+      console.log(`       src/styles.css  : ${JSON.stringify(rVal)}`)
+      console.log(`       index.html      : ${JSON.stringify(iVal)}`)
+      console.log(`       public/demo.html: ${JSON.stringify(dVal)}`)
+    }
+  }
+}
+
+const reactKeyframes = keyframesFrom(stylesCss)
+const indexKeyframes = keyframesFrom(indexSource)
+const demoKeyframes = keyframesFrom(demoSource)
+
+const reportKeyframes = (label, list) => {
+  if (!list) {
+    failed = true
+    console.log(`  MISS ${label}: null`)
+    return
+  }
+  console.log(`  ok   ${label}: ${list.length} keyframes`)
+}
+
+console.log('Keyframe parity check')
+reportKeyframes('src/styles.css    keyframes', reactKeyframes)
+reportKeyframes('index.html        keyframes', indexKeyframes)
+reportKeyframes('public/demo.html  keyframes', demoKeyframes)
+
+const diffKeyframes = (fileLabel, reference, candidate) => {
+  if (!reference || !candidate || same(reference, candidate)) return
+  failed = true
+  const refSet = new Set(reference)
+  const candSet = new Set(candidate)
+  const missing = reference.filter((k) => !candSet.has(k))
+  const extra = candidate.filter((k) => !refSet.has(k))
+  const parts = [
+    ...(missing.length ? [`missing ${missing.join(', ')}`] : []),
+    ...(extra.length ? [`extra ${extra.join(', ')}`] : []),
+  ]
+  console.log(`  FAIL ${fileLabel} @keyframes differ from src/styles.css (${parts.join('; ')})`)
+}
+
+diffKeyframes('index.html', reactKeyframes, indexKeyframes)
+diffKeyframes('public/demo.html', reactKeyframes, demoKeyframes)
+
 // Social-meta parity guard: the React app (index.html) and the vanilla
 // fallback (public/demo.html) must both carry the Open Graph block, so a
 // shared/linked demo page doesn't preview as a bare text line. Assert the
@@ -205,11 +373,11 @@ for (const file of ['index.html', 'public/demo.html', 'public/404.html']) {
 
 if (failed) {
   console.error(
-    '\nDance-mode lists, mode buttons, dance classes, or caption strings drifted. ' +
-      'Update `MODES`/`CAPTIONS` in src/lib/dance.ts, `.mode-*` rules in src/styles.css, ' +
-      'and the `modes` array, `data-mode` buttons, `.mode-*` rules, and `captions` map in index.html / public/demo.html to match.\n' +
+    '\nDance-mode lists, mode buttons, dance classes, caption strings, animation rules, or @keyframes drifted. ' +
+      'Update `MODES`/`CAPTIONS` in src/lib/dance.ts, `.mode-*` animation rules and `@keyframes` in src/styles.css, ' +
+      'and the `modes` array, `data-mode` buttons, `.mode-*` animation rules, `@keyframes`, and `captions` map in index.html / public/demo.html to match.\n' +
       'or the social-meta block drifted. Update index.html, public/demo.html, and public/404.html to all carry the full OG block.',
   )
   process.exit(1)
 }
-console.log('  All dance-mode, button, class, and caption lists agree.')
+console.log('  All dance-mode, button, class, caption, animation, and keyframe lists agree.')
